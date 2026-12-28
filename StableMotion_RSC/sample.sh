@@ -1,1 +1,3 @@
-python sample.py --project_dir results --num 1
+#!/bin/sh
+set -eu
+python sample.py --num 1 --ensemble-size 2 "$@"
