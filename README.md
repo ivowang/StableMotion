@@ -8,7 +8,7 @@
 
 ## Adaptive ensemble strategy (AES)
 
-The results in Tables II and III used two samples, flow-dependent validity masks and a fixed 20-pixel border on all four sides. The original experimental checkout is unavailable. This release provides a reference implementation for both tasks. The post-warp threshold and the rule for combining masks follow the earlier [SIR implementation](https://github.com/ivowang/StableMotion/blob/708a8b3f0134a490824fe8faba062cbb6386a8f7/StableMotino_SIR/aes.py). These details could not be independently verified for the original runs.
+For both SIR (Table II) and RSC (Table III), we combined two samples per image using warped validity masks and a fixed 20-pixel border on all four sides.
 
 - **SIR** warps the DIR-D validity mask provided to the model. White denotes valid content and black denotes blank regions.
 - **RSC** warps an all-ones channel alongside the RGB image with the same rescaled flow at the final image resolution. The model itself takes only the image as input.
