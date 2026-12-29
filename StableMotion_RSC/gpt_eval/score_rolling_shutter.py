@@ -39,15 +39,31 @@ METHODS = ("yang", "ours")
 METHOD_LABELS = {"yang": "YANG", "ours": "OURS"}
 TIE_THRESHOLD = 0.25
 
-SYSTEM_PROMPT = """You are an expert reviewer for single-image rolling shutter correction (RSC).
+
+def rubric_prompt(joint: bool) -> str:
+    if joint:
+        outputs = "The two outputs are candidate corrected images."
+        instructions = (
+            "Score only what can be inferred from the three provided images. "
+            "Compare each output against the input RS image and against the other output."
+        )
+        target = "each method and each dimension"
+    else:
+        outputs = "The output is one candidate corrected image."
+        instructions = (
+            "Score only what can be inferred from the two provided images: INPUT and OUTPUT. "
+            "Do not compare against another method, because no other method output is visible in this conversation."
+        )
+        target = "the output"
+    return f"""You are an expert reviewer for single-image rolling shutter correction (RSC).
 
 Task definition:
 - The input is a rolling-shutter (RS) image captured with row-wise exposure, so straight structures may lean, bend, wobble, or curve, and scene content may be skewed by camera/device motion.
-- The output is one candidate corrected image. A strong output should look closer to a global-shutter (GS) image: reduced row-wise skew/wobble, straighter buildings/poles/edges, plausible object shapes, preserved scene content, and no over-correction or new artifacts.
+- {outputs} A strong output should look closer to a global-shutter (GS) image: reduced row-wise skew/wobble, straighter buildings/poles/edges, plausible object shapes, preserved scene content, and no over-correction or new artifacts.
 
-Score only what can be inferred from the two provided images: INPUT and OUTPUT. Do not compare against another method, because no other method output is visible in this conversation. Penalize residual RS distortion, over-correction, bent straight lines, stretched local regions, ghosting, tearing, duplicated content, blur/noise, severe crop, hallucinated or missing objects, and unnatural appearance.
+{instructions} Penalize residual RS distortion, over-correction, bent straight lines, stretched local regions, ghosting, tearing, duplicated content, blur/noise, severe crop, hallucinated or missing objects, and unnatural appearance.
 
-Return JSON only. Use integer scores from 0 to 10 for the output:
+Return JSON only. Use integer scores from 0 to 10 for {target}:
 1. rs_suppression: How well are rolling-shutter skew, wobble, bending, and row-wise deformation corrected?
 2. geometry_structure: Are salient straight lines, buildings, poles, road edges, object shapes, and moving objects geometrically plausible and continuous?
 3. content_preservation: Does the output keep the input scene content and field of view without excessive cropping, missing regions, or hallucination?
@@ -55,6 +71,17 @@ Return JSON only. Use integer scores from 0 to 10 for the output:
 5. naturalness: Does the corrected image look like a coherent natural global-shutter photograph?
 
 Use the full 0-10 range. A score of 10 is near publication-quality; 7-8 is good with minor issues; 4-6 has clear but not catastrophic problems; 1-3 is poor; 0 is unusable or impossible to judge."""
+
+
+JOINT_USER_PROMPT = """Evaluate pair_id={pair_id}.
+
+Image order:
+1. INPUT rolling-shutter image.
+2. YANG corrected image.
+3. OURS corrected image.
+
+Score both outputs with the RSC rubric. Use the keys yang and ours for the two outputs.
+Give a concise rationale for each output and for the comparison."""
 
 USER_PROMPT_TEMPLATE = """Evaluate pair_id={pair_id}, method={method}.
 
@@ -112,6 +139,32 @@ SCORING_SCHEMA = {
         "confidence": {"type": "integer", "minimum": 0, "maximum": 10},
     },
     "required": ["pair_id", "method", "scores", "rationale", "failure_modes", "confidence"],
+}
+
+
+def method_fields(field: str, *, comparison: bool = False) -> dict[str, Any]:
+    names = [*METHODS, "comparison"] if comparison else list(METHODS)
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {name: SCORING_SCHEMA["properties"][field] for name in names},
+        "required": names,
+    }
+
+
+JOINT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "pair_id": {"type": "string"},
+        "scores": method_fields("scores"),
+        "winner": {"type": "string", "enum": [*METHODS, "tie"]},
+        "preference_margin": {"type": "integer", "minimum": 0, "maximum": 10},
+        "rationale": method_fields("rationale", comparison=True),
+        "failure_modes": method_fields("failure_modes"),
+        "confidence": {"type": "integer", "minimum": 0, "maximum": 10},
+    },
+    "required": ["pair_id", "scores", "winner", "preference_margin", "rationale", "failure_modes", "confidence"],
 }
 
 
@@ -207,24 +260,24 @@ def build_request_payload(
     max_output_tokens: int,
     reasoning_effort: str | None,
 ) -> dict[str, Any]:
-    if method not in METHODS:
+    joint = method == "joint"
+    if not joint and method not in METHODS:
         raise ValueError(f"Unknown method: {method}")
-    method_label = METHOD_LABELS[method]
-    output_image = triptych.yang_image if method == "yang" else triptych.ours_image
+    template = JOINT_USER_PROMPT if joint else USER_PROMPT_TEMPLATE
+    content = [
+        {"type": "input_text", "text": template.format(pair_id=pair_id, method=method)},
+        {"type": "input_text", "text": "INPUT rolling-shutter image:"},
+        {"type": "input_image", "image_url": image_to_png_data_url(triptych.input_image), "detail": detail},
+    ]
+    for name in METHODS if joint else (method,):
+        output = triptych.yang_image if name == "yang" else triptych.ours_image
+        content.append({"type": "input_text", "text": f"{METHOD_LABELS[name]} output:"})
+        content.append({"type": "input_image", "image_url": image_to_png_data_url(output), "detail": detail})
     payload: dict[str, Any] = {
         "model": model,
         "input": [
-            {"role": "developer", "content": [{"type": "input_text", "text": SYSTEM_PROMPT}]},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": USER_PROMPT_TEMPLATE.format(pair_id=pair_id, method=method)},
-                    {"type": "input_text", "text": "INPUT rolling-shutter image:"},
-                    {"type": "input_image", "image_url": image_to_png_data_url(triptych.input_image), "detail": detail},
-                    {"type": "input_text", "text": f"{method_label} output:"},
-                    {"type": "input_image", "image_url": image_to_png_data_url(output_image), "detail": detail},
-                ],
-            },
+            {"role": "developer", "content": [{"type": "input_text", "text": rubric_prompt(joint)}]},
+            {"role": "user", "content": content},
         ],
         "max_output_tokens": max_output_tokens,
     }
@@ -234,9 +287,9 @@ def build_request_payload(
         payload["text"] = {
             "format": {
                 "type": "json_schema",
-                "name": "rolling_shutter_pair_score",
+                "name": "rolling_shutter_comparison_score" if joint else "rolling_shutter_pair_score",
                 "strict": True,
-                "schema": SCORING_SCHEMA,
+                "schema": JOINT_SCHEMA if joint else SCORING_SCHEMA,
             }
         }
     elif response_format == "json_object":
@@ -350,7 +403,9 @@ def normalize_method_scores(scores: dict[str, Any]) -> dict[str, int | float]:
     for field in SCORE_FIELDS:
         if field not in scores:
             raise ValueError(f"Model response is missing score field {field!r}")
-        value = int(scores[field])
+        value = scores[field]
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"Score {field!r} must be an integer")
         if value < 0 or value > 10:
             raise ValueError(f"Score {field!r}={value} is outside 0..10")
         normalized[field] = value
@@ -396,6 +451,31 @@ def normalize_pair_record(pair_id: str, concat_path: Path, method: str, parsed: 
         "rationale": normalized["rationale"],
         "failure_modes": normalized["failure_modes"],
         "confidence": normalized["confidence"],
+    }
+
+
+def normalize_joint_record(pair_id: str, concat_path: Path, parsed: dict[str, Any]) -> dict[str, Any]:
+    if parsed.get("pair_id") != pair_id:
+        raise ValueError(f"Expected pair_id {pair_id!r}, got {parsed.get('pair_id')!r}")
+    raw = parsed.get("scores")
+    scores = {}
+    for method in METHODS:
+        if not isinstance(raw, dict) or not isinstance(raw.get(method), dict):
+            raise ValueError(f"Missing joint scores for {method!r}")
+        scores[method] = normalize_method_scores(raw[method])
+    delta = round(scores["ours"]["overall"] - scores["yang"]["overall"], 4)
+    return {
+        "scoring_mode": "joint",
+        "pair_id": pair_id,
+        "concat_path": str(concat_path),
+        "scores": scores,
+        "delta_ours_minus_yang": delta,
+        "winner": winner_from_delta(delta),
+        "model_winner": parsed.get("winner"),
+        "preference_margin": parsed.get("preference_margin"),
+        "rationale": parsed.get("rationale", {}),
+        "failure_modes": parsed.get("failure_modes", {}),
+        "confidence": parsed.get("confidence"),
     }
 
 
@@ -468,6 +548,8 @@ def aggregate_values(values: list[float]) -> dict[str, float | None]:
 
 
 def build_comparison_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if records and records[0]["scoring_mode"] == "joint":
+        return records
     grouped: dict[str, dict[str, dict[str, Any]]] = {}
     concat_paths: dict[str, str] = {}
     for record in records:
@@ -505,13 +587,13 @@ def build_summary(records: list[dict[str, Any]], config: dict[str, Any]) -> dict
         "methods": {},
     }
     for method in METHODS:
-        method_records = [record for record in records if record["method"] == method]
-        method_summary = {
-            "num_scored_pairs": len(method_records),
-            "overall": aggregate_values([float(record["scores"]["overall"]) for record in method_records]),
-        }
-        for field in SCORE_FIELDS:
-            method_summary[field] = aggregate_values([float(record["scores"][field]) for record in method_records])
+        if config.get("scoring_mode") == "joint":
+            ratings = [record["scores"][method] for record in records]
+        else:
+            ratings = [record["scores"] for record in records if record["method"] == method]
+        method_summary = {"num_scored_pairs": len(ratings)}
+        for field in ("overall", *SCORE_FIELDS):
+            method_summary[field] = aggregate_values([float(scores[field]) for scores in ratings])
         summary["methods"][method] = method_summary
     return summary
 
@@ -553,7 +635,7 @@ def write_csv(path: Path, records: list[dict[str, Any]]) -> None:
             writer.writerow(row)
 
 
-def write_comparison_csv(path: Path, records: list[dict[str, Any]]) -> None:
+def write_comparison_csv(path: Path, records: list[dict[str, Any]], *, joint: bool = False) -> None:
     fieldnames = [
         "pair_id",
         "concat_path",
@@ -562,20 +644,22 @@ def write_comparison_csv(path: Path, records: list[dict[str, Any]]) -> None:
         "delta_ours_minus_yang",
         "winner",
     ]
+    if joint:
+        fieldnames.extend(["model_winner", "confidence"])
+        fieldnames.extend(f"{method}_{field}" for method in METHODS for field in SCORE_FIELDS)
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         for record in records:
-            writer.writerow(
-                {
-                    "pair_id": record["pair_id"],
-                    "concat_path": record["concat_path"],
-                    "yang_overall": record["scores"]["yang"]["overall"],
-                    "ours_overall": record["scores"]["ours"]["overall"],
-                    "delta_ours_minus_yang": record["delta_ours_minus_yang"],
-                    "winner": record["winner"],
-                }
-            )
+            row = {key: record[key] for key in ("pair_id", "concat_path", "delta_ours_minus_yang", "winner")}
+            for method in METHODS:
+                scores = record["scores"][method]
+                row[f"{method}_overall"] = scores["overall"]
+                if joint:
+                    row.update({f"{method}_{field}": scores[field] for field in SCORE_FIELDS})
+            if joint:
+                row.update(model_winner=record["model_winner"], confidence=record["confidence"])
+            writer.writerow(row)
 
 
 def load_existing_records(path: Path) -> list[dict[str, Any]]:
@@ -593,14 +677,18 @@ def load_existing_records(path: Path) -> list[dict[str, Any]]:
 def save_run_outputs(output_dir: Path, records: list[dict[str, Any]], config: dict[str, Any]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     write_jsonl(output_dir / "pair_scores.jsonl", records)
-    write_csv(output_dir / "pair_scores.csv", records)
-    comparison_records = build_comparison_records(records)
-    write_jsonl(output_dir / "comparison_pairs.jsonl", comparison_records)
-    write_comparison_csv(output_dir / "comparison_pairs.csv", comparison_records)
+    joint = config["scoring_mode"] == "joint"
+    if joint:
+        write_comparison_csv(output_dir / "pair_scores.csv", records, joint=True)
+    else:
+        write_csv(output_dir / "pair_scores.csv", records)
+        comparison_records = build_comparison_records(records)
+        write_jsonl(output_dir / "comparison_pairs.jsonl", comparison_records)
+        write_comparison_csv(output_dir / "comparison_pairs.csv", comparison_records)
     (output_dir / "summary.json").write_text(
         json.dumps(build_summary(records, config), indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    (output_dir / "rubric_prompt.txt").write_text(SYSTEM_PROMPT + "\n", encoding="utf-8")
+    (output_dir / "rubric_prompt.txt").write_text(rubric_prompt(joint) + "\n", encoding="utf-8")
 
 
 def default_output_dir(concat_dir: Path) -> Path:
@@ -613,6 +701,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         description="Compare Yang and Ours rolling-shutter correction outputs with a GPT-5.4-compatible API."
     )
     parser.add_argument("concat_dir", type=Path, help="Folder of horizontal triptychs: input, Yang, Ours.")
+    parser.add_argument(
+        "--scoring-mode", choices=("joint", "independent"), default="joint",
+        help="Score both outputs in one request (joint, Table IV) or one request per output (independent).",
+    )
     parser.add_argument("--provider", type=Path, default=Path("provider.json"), help="Provider JSON path.")
     parser.add_argument("--provider-name", default=None, help="Provider key in provider.json.")
     parser.add_argument("--model", default="gpt-5.4", help="Model name to send to the provider.")
@@ -629,7 +721,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--retries", type=int, default=2)
     parser.add_argument("--sleep", type=float, default=0.0, help="Seconds to sleep between successful requests.")
-    parser.add_argument("--limit", type=int, default=None, help="Randomly sample and score N triptychs.")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--limit", type=int, default=None, help="Randomly sample and score N triptychs.")
+    selection.add_argument("--sample-manifest", type=Path, help="Read a fixed list of triptych filenames.")
     parser.add_argument(
         "--sample-seed",
         type=int,
@@ -648,16 +742,43 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"Concat directory does not exist: {concat_dir}")
 
     save_dir = (args.save_dir or default_output_dir(args.concat_dir)).resolve()
+    joint = args.scoring_mode == "joint"
+    mode = "joint" if joint else "independent_pairwise"
+    previous = load_existing_records(save_dir / "pair_scores.jsonl")
+    summary_file = save_dir / "summary.json"
+    if summary_file.exists():
+        previous_mode = json.loads(summary_file.read_text(encoding="utf-8"))["config"].get("scoring_mode")
+        if previous_mode and previous_mode != mode:
+            raise SystemExit("Different scoring mode in this output directory. Use a separate --save-dir.")
+    if any(record.get("scoring_mode") != mode for record in previous):
+        raise SystemExit("Incompatible scoring mode in pair_scores.jsonl. Use a separate --save-dir.")
+    if previous and not args.resume:
+        raise SystemExit("Saved scores exist. Use --resume or a new --save-dir.")
+    records = previous
+    done_keys = {(record["pair_id"], "joint" if joint else record["method"]) for record in records}
+
     all_concat_paths = list_concat_images(concat_dir)
     sample_manifest_path = save_dir / "sample_manifest.txt"
-    if args.limit is not None and args.resume and sample_manifest_path.exists():
+    if args.sample_manifest is not None:
+        concat_paths = load_sample_manifest(args.sample_manifest, concat_dir)
+        sampling_source = "provided_manifest"
+    elif args.resume and sample_manifest_path.exists():
         concat_paths = load_sample_manifest(sample_manifest_path, concat_dir)
         sampling_source = "existing_manifest"
     else:
         rng = random.Random(args.sample_seed) if args.sample_seed is not None else None
         concat_paths = sample_concat_paths(all_concat_paths, args.limit, rng=rng)
         sampling_source = "random_sample" if args.limit is not None and args.limit < len(all_concat_paths) else "all"
-    if args.limit is not None:
+    if sampling_source in {"provided_manifest", "existing_manifest"}:
+        for path in concat_paths:
+            if not path.resolve().is_relative_to(concat_dir) or not is_image_file(path):
+                raise SystemExit(f"Invalid image in sample manifest: {path}")
+    selected_ids = {path.stem for path in concat_paths}
+    if len(selected_ids) != len(concat_paths):
+        raise SystemExit("Each triptych must have a unique filename stem.")
+    if any(pair_id not in selected_ids for pair_id, _ in done_keys):
+        raise SystemExit("Saved scores include other images. Check your sample selection or use a new --save-dir.")
+    if args.sample_manifest is not None or args.limit is not None:
         save_sample_manifest(sample_manifest_path, concat_dir, concat_paths)
 
     config = {
@@ -672,20 +793,11 @@ def main(argv: list[str] | None = None) -> int:
         "limit": args.limit,
         "sample_seed": args.sample_seed,
         "sampling_source": sampling_source,
-        "scoring_mode": "independent_pairwise",
+        "scoring_mode": mode,
         "num_available_triptychs": len(all_concat_paths),
         "num_triptychs": len(concat_paths),
         "dry_run": args.dry_run,
     }
-
-    pair_scores_path = save_dir / "pair_scores.jsonl"
-    records = load_existing_records(pair_scores_path) if args.resume else []
-    records = [
-        record
-        for record in records
-        if record.get("scoring_mode") == "independent_pairwise" and record.get("method") in METHODS
-    ]
-    done_keys = {(record["pair_id"], record["method"]) for record in records}
 
     if args.dry_run:
         for path in concat_paths:
@@ -704,7 +816,7 @@ def main(argv: list[str] | None = None) -> int:
     for index, concat_path in enumerate(concat_paths, start=1):
         pair_id = concat_path.stem
         triptych = split_horizontal_triptych(concat_path)
-        for method in METHODS:
+        for method in ("joint",) if joint else METHODS:
             if (pair_id, method) in done_keys:
                 print(f"[{index}/{len(concat_paths)}] skip existing {pair_id} / {method}")
                 continue
@@ -722,11 +834,15 @@ def main(argv: list[str] | None = None) -> int:
             response = post_json(
                 url=url, api_key=api_key, payload=payload, timeout=args.timeout, retries=args.retries
             )
-            (raw_dir / f"{pair_id}_{method}.json").write_text(
+            raw_name = f"{pair_id}.json" if joint else f"{pair_id}_{method}.json"
+            (raw_dir / raw_name).write_text(
                 json.dumps(response, indent=2, ensure_ascii=False), encoding="utf-8"
             )
             parsed = extract_response_json(response)
-            record = normalize_pair_record(pair_id=pair_id, concat_path=concat_path, method=method, parsed=parsed)
+            if joint:
+                record = normalize_joint_record(pair_id, concat_path, parsed)
+            else:
+                record = normalize_pair_record(pair_id, concat_path, method, parsed)
             records.append(record)
             done_keys.add((pair_id, method))
             save_run_outputs(save_dir, records, config)
@@ -734,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(args.sleep)
 
     save_run_outputs(save_dir, records, config)
-    print(f"Scored method pairs: {len(records)}")
+    print(f"Scored requests ({args.scoring_mode}): {len(records)}")
     print(f"Complete comparisons: {len(build_comparison_records(records))}")
     print(f"Results saved to: {save_dir}")
     return 0

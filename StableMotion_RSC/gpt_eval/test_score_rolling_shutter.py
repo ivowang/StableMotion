@@ -1,7 +1,11 @@
+import csv
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -185,6 +189,128 @@ class ScoreRollingShutterTest(unittest.TestCase):
             selected = rsc.load_sample_manifest(manifest, root)
 
             self.assertEqual([path.name for path in selected], ["frame-3.jpg", "frame-1.jpg"])
+
+
+class ScoringModeTest(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.inputs = self.root / "triptychs"
+        self.inputs.mkdir()
+        image = Image.new("RGB", (3, 1))
+        image.putdata([(255, 0, 0), (0, 255, 0), (0, 0, 255)])
+        image.save(self.inputs / "scene.png")
+        self.run_dir = self.root / "results"
+        self.args = [str(self.inputs), "--save-dir", str(self.run_dir)]
+        self.scores = {"yang": dict.fromkeys(rsc.SCORE_FIELDS, 5), "ours": dict.fromkeys(rsc.SCORE_FIELDS, 5)}
+        self.scores["ours"]["geometry_structure"] = 6
+        # The weighted difference is exactly the tie threshold. Keep the model vote separately.
+        self.joint = {
+            "pair_id": "scene", "scores": self.scores, "winner": "ours", "preference_margin": 1,
+            "rationale": {"yang": "a", "ours": "b", "comparison": "c"},
+            "failure_modes": {"yang": ["none"], "ours": ["none"]}, "confidence": 8,
+        }
+
+    def run_offline(self, options, responses):
+        with patch.object(rsc, "load_provider", return_value=("test", "https://example.invalid", "")), \
+                patch.object(rsc, "post_json", side_effect=responses) as send, redirect_stdout(io.StringIO()):
+            self.assertEqual(rsc.main(self.args + options), 0)
+        return [c.kwargs["payload"] for c in send.call_args_list]
+
+    def test_default_uses_one_joint_request_in_triptych_order(self):
+        self.assertEqual(getattr(rsc.parse_args(self.args), "scoring_mode", None), "joint")
+        payload, = self.run_offline([], [{"output_parsed": self.joint}])
+        content = payload["input"][1]["content"]
+        images = [item["image_url"] for item in content if item["type"] == "input_image"]
+        tiles = rsc.split_horizontal_triptych(self.inputs / "scene.png")
+        self.assertEqual(images, [rsc.image_to_png_data_url(im)
+                                  for im in (tiles.input_image, tiles.yang_image, tiles.ours_image)])
+        prompt = payload["input"][0]["content"][0]["text"]
+        self.assertIn("against the other output", prompt)
+        self.assertEqual((self.run_dir / "rubric_prompt.txt").read_text(), prompt + "\n")
+        schema = payload["text"]["format"]["schema"]
+        self.assertEqual(schema["properties"]["scores"]["required"], ["yang", "ours"])
+        record = json.loads((self.run_dir / "pair_scores.jsonl").read_text())
+        self.assertEqual(record["winner"], "tie")
+        self.assertEqual(record["model_winner"], "ours")
+        self.assertEqual(record["scores"]["ours"]["overall"], 5.25)
+        summary = json.loads((self.run_dir / "summary.json").read_text())
+        self.assertEqual(summary["config"]["scoring_mode"], "joint")
+        self.assertEqual(summary["methods"]["ours"]["overall"]["mean"], 5.25)
+        self.assertEqual(summary["num_complete_comparisons"], 1)
+        with (self.run_dir / "pair_scores.csv").open() as scores:
+            row, = csv.DictReader(scores)
+        self.assertEqual(row["ours_geometry_structure"], "6")
+        self.assertEqual(row["yang_geometry_structure"], "5")
+        self.assertTrue((self.run_dir / "raw_responses/scene.json").is_file())
+        self.assertEqual(self.run_offline(["--resume"], []), [])
+
+    def test_independent_mode_preserves_one_request_per_output(self):
+        self.assertTrue(hasattr(rsc.parse_args(self.args), "scoring_mode"))
+        responses = [{"output_parsed": {"pair_id": "scene", "method": m, "scores": self.scores[m]}}
+                     for m in rsc.METHODS]
+        payloads = self.run_offline(["--scoring-mode", "independent"], responses)
+        self.assertEqual(len(payloads), 2)
+        for method, payload in zip(rsc.METHODS, payloads):
+            content = payload["input"][1]["content"]
+            self.assertEqual(sum(c["type"] == "input_image" for c in content), 2)
+            self.assertIn("Do not compare", payload["input"][0]["content"][0]["text"])
+            self.assertTrue((self.run_dir / "raw_responses" / f"scene_{method}.json").is_file())
+        self.assertTrue((self.run_dir / "comparison_pairs.csv").exists())
+        summary = json.loads((self.run_dir / "summary.json").read_text())
+        self.assertEqual(summary["num_scored_pairs"], 2)
+        self.assertEqual(summary["num_complete_comparisons"], 1)
+        self.assertEqual(summary["config"]["scoring_mode"], "independent_pairwise")
+        self.assertEqual(self.run_offline(["--scoring-mode", "independent", "--resume"], []), [])
+
+    def test_mode_mismatch_cannot_overwrite_a_completed_run(self):
+        self.run_dir.mkdir()
+        saved = self.run_dir / "pair_scores.jsonl"
+        old = json.dumps(rsc.normalize_pair_record(
+            "scene", self.inputs / "scene.png", "yang", {"scores": self.scores["yang"]}
+        ))
+        saved.write_text(old + "\n")
+        with self.assertRaisesRegex(SystemExit, "scoring mode"):
+            self.run_offline(["--resume", "--dry-run"], [])
+        self.assertEqual(saved.read_text(), old + "\n")
+
+    def test_joint_requires_both_scores_for_the_expected_image(self):
+        for problem, message in (({"pair_id": "other"}, "pair_id"),
+                                 ({"scores": {"yang": self.scores["yang"]}}, "ours")):
+            with self.subTest(problem=problem), self.assertRaisesRegex(ValueError, message):
+                self.run_offline([], [{"output_parsed": {**self.joint, **problem}}])
+        self.assertFalse((self.run_dir / "pair_scores.jsonl").exists())
+
+    def test_dry_run_cannot_clear_existing_scores(self):
+        self.run_offline([], [{"output_parsed": self.joint}])
+        path = self.run_dir / "pair_scores.jsonl"
+        original = path.read_text()
+        with self.assertRaisesRegex(SystemExit, "--resume"):
+            self.run_offline(["--dry-run"], [])
+        self.assertEqual(path.read_text(), original)
+
+    def test_manifest_only_selects_images_in_the_triptych_directory(self):
+        Image.new("RGB", (3, 1)).save(self.root / "other.png")
+        manifest = self.root / "frames.txt"
+        manifest.write_text("../other.png\n")
+        with self.assertRaisesRegex(SystemExit, "manifest"):
+            self.run_offline(["--sample-manifest", str(manifest), "--dry-run"], [])
+
+    def test_fractional_rating_is_rejected(self):
+        self.scores["ours"]["geometry_structure"] = 6.9
+        with self.assertRaisesRegex(ValueError, "integer"):
+            self.run_offline([], [{"output_parsed": self.joint}])
+
+    def test_manifest_selects_exact_inputs_without_resampling(self):
+        self.assertTrue(hasattr(rsc.parse_args(self.args), "sample_manifest"))
+        manifest = self.root / "frames.txt"
+        manifest.write_text("scene.png\n")
+        Image.new("RGB", (6, 1)).save(self.inputs / "extra.png")
+        self.run_offline(["--sample-manifest", str(manifest), "--dry-run"], [])
+        self.assertEqual((self.run_dir / "sample_manifest.txt").read_text(), "scene.png\n")
+        summary = json.loads((self.run_dir / "summary.json").read_text())
+        self.assertEqual(summary["config"]["num_triptychs"], 1)
 
 
 if __name__ == "__main__":
